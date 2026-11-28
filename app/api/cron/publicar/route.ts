@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { waitUntil } from "@vercel/functions";
+import { urlBridge } from "@/lib/bridgeUrl";
+import { chatsOperador, enviarMensaje } from "@/lib/telegram";
 import { descargarImagen, necesitaRecorteFeedInstagram, recortarParaFeedInstagram, subirBufferAlBridge } from "@/lib/imagenFormato";
 
 // 300 s: los Reels de Instagram tardan en procesarse (vídeo) antes de poder publicarse.
@@ -9,7 +11,9 @@ export const maxDuration = 300;
 const BRIDGE_SECRET = process.env.BRIDGE_SECRET!;
 const BRIDGE_PROGRAMADAS = process.env.IONOS_BRIDGE_URL_PUBLICACIONES_PROGRAMADAS_LIST!;
 const BRIDGE_MARCAR = process.env.IONOS_BRIDGE_URL_PUBLICACION_MARCAR_RESULTADO!;
-const BRIDGE_QA_RECHAZAR = process.env.IONOS_BRIDGE_URL_PUBLICACION_QA_RECHAZAR!;
+// Sin variable en Vercel usa https://bridge.nerox.es/publicacion-qa-rechazar.php
+// (antes faltaba: la publicación rechazada nunca pasaba a Borrador y bloqueaba la cola)
+const BRIDGE_QA_RECHAZAR = urlBridge("IONOS_BRIDGE_URL_PUBLICACION_QA_RECHAZAR")!;
 const CRON_SECRET = process.env.CRON_SECRET!;
 const GROQ_API_KEY = process.env.GROQ_API_KEY!;
 const WHATSAPP_ACCESS_TOKEN = process.env.WHATSAPP_ACCESS_TOKEN!;
@@ -416,6 +420,19 @@ async function publicarReelEnInstagram(igId: string, token: string, texto: strin
   return { error: "El Reel tardó demasiado en procesarse en Instagram (más de 3 min)." };
 }
 
+const escaparHtml = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** Aviso por Telegram (WhatsApp solo llega si escribiste al número en las últimas 24 h). */
+async function avisarTelegram(html: string) {
+  try {
+    const chats = await chatsOperador();
+    const base = (process.env.NEXTAUTH_URL || "https://social.nerox.es").replace(/\/+$/, "");
+    await Promise.all(chats.map((c) => enviarMensaje(c, html, [[{ texto: "Abrir Calendario", url: `${base}/calendario` }]]).catch(() => null)));
+  } catch (err) {
+    console.error("[publicar] No se pudo avisar por Telegram:", err);
+  }
+}
+
 async function procesarPublicaciones() {
   const res = await fetch(BRIDGE_PROGRAMADAS, {
     method: "POST",
@@ -424,6 +441,11 @@ async function procesarPublicaciones() {
     cache: "no-store",
   });
   const publicaciones: PublicacionProgramada[] = await res.json().catch(() => []);
+  if (!res.ok || !Array.isArray(publicaciones)) {
+    console.error(`[publicar] El bridge de programadas respondió ${res.status}:`, JSON.stringify(publicaciones).slice(0, 300));
+  } else {
+    console.log(`[publicar] ${publicaciones.length} publicación(es) pendiente(s)`);
+  }
 
   const resumen = [];
 
@@ -433,11 +455,18 @@ async function procesarPublicaciones() {
     // --- QA de Marca: revisa antes de publicar en cualquier red ---
     const qa = await evaluarQA(pub.texto);
     if (!qa.aprueba) {
-      await fetch(BRIDGE_QA_RECHAZAR, {
+      const rechazo = await fetch(BRIDGE_QA_RECHAZAR, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Bridge-Secret": BRIDGE_SECRET },
         body: JSON.stringify({ id: pub.id }),
-      }).catch(() => {});
+      }).catch((err) => {
+        console.error("[publicar] No se pudo pasar a Borrador la publicación rechazada por QA:", err);
+        return null;
+      });
+      console.log(`[publicar] QA rechaza ${pub.id} (${rechazo?.ok ? "pasada a Borrador" : "NO se pudo pasar a Borrador"}): ${qa.motivo || "sin motivo"}`);
+      await avisarTelegram(
+        `🛑 <b>QA de marca: publicación NO publicada</b>\n\n<b>${escaparHtml((pub as { titulo?: string }).titulo || pub.texto.slice(0, 80))}</b>\nMotivo: ${escaparHtml(qa.motivo || "No cumple la rúbrica de marca")}\n\nHa quedado en <b>Borrador</b>. Revísala en el Calendario y vuelve a programarla o publícala ahora.`
+      );
 
       await enviarAlertaWhatsApp(
         `⚠️ Nerox QA: una publicación NO se publicó automáticamente.\n\nMotivo: ${qa.motivo || "No cumple la rúbrica de marca"}\n\nQuedó en Borrador para que la revises: "${pub.texto.slice(0, 100)}..."`
@@ -478,6 +507,7 @@ async function procesarPublicaciones() {
       resultadosPorRed.push({ red: red.red, ...resultado });
     }
 
+    console.log(`[publicar] ${pub.id}: ${resultadosPorRed.map((r) => `${r.red} ${r.error ? `✗ ${r.error}` : "✓"}`).join(" · ") || "sin redes compatibles"}`);
     if (resultadosPorRed.length > 0) {
       await fetch(BRIDGE_MARCAR, {
         method: "POST",

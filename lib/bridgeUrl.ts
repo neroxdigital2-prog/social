@@ -13,6 +13,7 @@ export const ARCHIVOS_POR_DEFECTO: Record<string, string> = {
   IONOS_BRIDGE_URL_VIGILANTE: "vigilante.php",
   IONOS_BRIDGE_URL_AUTOPILOTO: "autopiloto.php",
   IONOS_BRIDGE_URL_ESTADISTICAS: "estadisticas.php",
+  IONOS_BRIDGE_URL_PUBLICACION_QA_RECHAZAR: "publicacion-qa-rechazar.php",
 };
 
 export function urlBridge(variable: string): string | undefined {
